@@ -139,7 +139,7 @@ namespace xer {
 			constexpr std::size_t ISGATE = 32;
 			const std::size_t depth_gate = static_cast<std::size_t>(std::log2f(static_cast<float>(N + 1))) << 1;
 
-			vector<std::size_t>stack;
+			::xer::vector<std::size_t>stack;
 			if (N > ISGATE && (!stack.reserve(depth_gate)))return false;
 
 			std::size_t l = 0;

@@ -10,6 +10,8 @@
 #	include <unistd.h>
 #endif
 
+#include <threads.h>
+
 namespace xer {
 	std::size_t hardware_concurrency()noexcept {
 #if XER_PLATFORM(WINDOWS)

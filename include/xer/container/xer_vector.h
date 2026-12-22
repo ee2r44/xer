@@ -204,6 +204,14 @@ namespace xer {
 
 		}
 
+		bool uninitialized_resize(const std::size_t new_size)noexcept
+			requires std::is_unsigned_v<T> && (!std::is_same_v<T, bool>) {
+			if (new_size > capacity_ && (!expand_unchecked(new_size)))return false;
+			size_ = new_size;
+
+			return true;
+		}
+
 		bool erase(const std::size_t index)noexcept {
 			if (index >= size_)return false;
 

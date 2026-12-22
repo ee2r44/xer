@@ -3,12 +3,16 @@
 
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <type_traits>
 #include "../macro/xer_macro.h"
 #include "../utility/xer_move.h"
 #include "../algorithm/xer_max.h"
+#include "../bit/xer_byteswap.h"
 #include "xer_vector.h"
+#include "xer_span.h"
 
 namespace xer {
 
@@ -23,7 +27,6 @@ namespace xer {
 		std::size_t icount_;
 		::xer::vector<std::size_t>offsets_;
 		::xer::vector<Int>graph_;
-
 
 	public:
 		csr_graph()noexcept :
@@ -139,6 +142,109 @@ namespace xer {
 			Int* const p = graph_.data() + iEnd0;
 			std::memmove(p, p + 1, (N - iEnd0) * sizeof(Int));
 			graph_.erase_last_unchecked();
+
+			return true;
+		}
+
+		::xer::span<Int, true> get_out_neighbors(const Int i)const noexcept {
+			if (i >= icount_)return ::xer::span<Int, true>{};
+
+			//i < icount <= (~static_cast<std::size_t>(0))-1
+			const std::size_t L = offsets_[i];
+			const std::size_t R = offsets_[static_cast<std::size_t>(i) + 1];
+
+			return
+				::xer::span<Int, true>{
+				graph_.data() + L,
+					R - L
+			};
+
+		}
+
+		//0f0001
+
+		bool load(std::FILE*const f)noexcept {
+			if (f == nullptr)return false;
+			csr_graph c;
+
+			int buf;
+			if (std::fread(&buf, sizeof(int), 1, f) != 1)return false;
+
+			constexpr int mark = 0x01000000;
+			if (buf != 1 && buf != mark)return false;
+			const bool judge = buf == mark;
+			
+			if (std::fread(&(c.icount_), sizeof(std::size_t), 1, f) != 1)return false;
+			if (judge)c.icount_ = ::xer::byteswap(c.icount_);
+			constexpr std::size_t mask = [](){
+				if constexpr (sizeof(Int) < sizeof(std::size_t)) {
+					return static_cast<std::size_t>(1) << (sizeof(Int) * 8);
+				}
+				else {
+					return (~static_cast<std::size_t>(0)) - 1;
+				}
+				}();
+			if (c.icount_ > mask)return false;
+
+			if (c.icount_ > 0) {
+				const std::size_t N0 = c.icount_ + 1;
+				if ((!c.offsets_.uninitialized_resize(N0)) ||
+					std::fread(c.offsets_.data(), sizeof(std::size_t), N0, f) != N0)return false;
+				if (judge) {
+					for (std::size_t i = 0; i < N0; i++) {
+						c.offsets_[i] = ::xer::byteswap(c.offsets_[i]);
+					}
+				}
+
+				if (c.offsets_[0] != 0)return false;
+				for (std::size_t i = 1; i < c.icount_; i++) {
+					if (c.offsets_[i] > c.offsets_[i + 1])return false;
+				}
+
+				const std::size_t N1 = c.offsets_[c.icount_];
+
+				if (N1 > 0) {
+					if ((!c.graph_.uninitialized_resize(N1)) ||
+						std::fread(c.graph_.data(), sizeof(Int), N1, f) != N1)return false;
+					if (judge) {
+						for (std::size_t i = 0; i < N1; i++) {
+							c.graph_[i] = ::xer::byteswap(c.graph_[i]);
+						}
+					}
+
+					for (std::size_t i = 0; i < c.icount_; i++) {
+						const std::size_t R = c.offsets_[i + 1];
+						for (std::size_t L = c.offsets_[i]; L < R; L++) {
+							const Int n0 = c.graph_[L];
+							if (n0 >= c.icount_ ||
+								(L < R - 1 && n0 >= c.graph_[L + 1]))return false;
+						}
+					}
+				}
+
+			}
+			*this = ::xer::move(c);
+
+			return true;
+		}
+
+
+		bool store(std::FILE* const f)const noexcept {
+			if (f == nullptr)return false;
+
+			const int o = 1;
+
+			if (std::fwrite(&o, sizeof(int), 1, f) != 1 ||
+				std::fwrite(&icount_, sizeof(std::size_t), 1, f) != 1)return false;
+
+
+			if (icount_ > 0) {
+				if (std::fwrite(offsets_.data(), sizeof(std::size_t), offsets_.size(), f) != offsets_.size() ||
+					(graph_.size()>0 
+						&& std::fwrite(graph_.data(), sizeof(Int), graph_.size(), f) != graph_.size()
+						)
+					)return false;
+			}
 
 			return true;
 		}

@@ -52,20 +52,21 @@ namespace xer {
 		requires std::is_nothrow_constructible_v<T,Args...>
 		shared_ptr(valid_chain& v, Args&&...args)noexcept:
 		shared_ptr(){
-			if (!v)return;
-			ptr_ = ::xer::raw_alloc<Page>();
-			if (ptr_ == nullptr) {
-				v = false;
-				return;
-			}
-			::xer::construct_at(
-				::xer::addressof(ptr_->counter_),
-				1
-			);
+			if (v) {
+				ptr_ = ::xer::raw_alloc<Page>();
+				if (ptr_ == nullptr) {
+					v.cut_out();
+					return;
+				}
+				::xer::construct_at(
+					::xer::addressof(ptr_->counter_),
+					1
+				);
 
-			::xer::construct_at(
-				::xer::addressof(ptr_->data_),
-				::xer::forward<Args>(args)...);
+				::xer::construct_at(
+					::xer::addressof(ptr_->data_),
+					::xer::forward<Args>(args)...);
+			}
 		}
 
 

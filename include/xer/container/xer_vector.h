@@ -176,7 +176,6 @@ namespace xer {
 			size_++;
 		}
 
-
 		bool resize(const std::size_t new_size)noexcept {
 			if (new_size > size_) {
 				if (new_size > capacity_ && (!expand_unchecked(new_size)))return false;

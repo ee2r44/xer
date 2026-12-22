@@ -38,6 +38,10 @@ namespace xer {
 			return *this;
 		}
 
+		inline constexpr void cut_out()noexcept {
+			judge = false;
+		}
+
 	};
 }
 

@@ -21,6 +21,9 @@
 
 #if XER_SSE2_AVAILABLE
 #	include <immintrin.h>
+#elif XER_NEON_AVAILABLE
+#	include <arm_neon.h>
+#else
 #endif
 
 
@@ -49,6 +52,8 @@ namespace xer {
 			struct M128i {
 				__m128i h;
 
+				static constexpr std::uint32_t mask = 0x7FFF;
+
 				inline M128i(const Group* const XER_RESTRICT p)noexcept :
 					h(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))) {
 				}
@@ -56,18 +61,45 @@ namespace xer {
 				inline std::uint32_t match_empty()const noexcept {
 					const __m128i j{};
 
-					return _mm_movemask_epi8(_mm_cmpeq_epi8(h, j))&0x7FFF;
+					return _mm_movemask_epi8(_mm_cmpeq_epi8(h, j))&mask;
 				}
 
 				inline std::uint32_t match_have_unit()const noexcept {
 					const __m128i j{};
-					return (~_mm_movemask_epi8(_mm_cmpeq_epi8(h, j))) & 0x7FFF;
+					return (~_mm_movemask_epi8(_mm_cmpeq_epi8(h, j))) & mask;
 				}
 
 				inline std::uint32_t match(const std::uint8_t k)const noexcept {
 					const __m128i j = _mm_set1_epi8(static_cast<char>(k));
 
-					return _mm_movemask_epi8(_mm_cmpeq_epi8(h, j)) & 0x7FFF;
+					return _mm_movemask_epi8(_mm_cmpeq_epi8(h, j)) & mask;
+				}
+			};
+#elif XER_NEON_AVAILABLE
+			struct NeonGroup {
+				uint8x16_t h;
+				static constexpr std::uint64_t kMask = 0x0111'1111'1111'1111ull;
+
+				explicit NeonGroup(const Group* const XER_RESTRICT p) noexcept
+					: h(vld1q_u8(reinterpret_cast<const std::uint8_t*>(p))) {
+				}
+
+				static std::uint64_t collapse(const uint8x16_t cmp) noexcept {
+					return vget_lane_u64(
+						vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4)), 0);
+				}
+
+				std::uint64_t match_empty() const noexcept {
+					return collapse(vceqzq_u8(h)) & kMask;
+				}
+
+				// 省掉一条 vmvnq_u8
+				std::uint64_t match_have_unit() const noexcept {
+					return (~collapse(vceqzq_u8(h))) & kMask;
+				}
+
+				std::uint64_t match(const std::uint8_t k) const noexcept {
+					return collapse(vceqq_u8(h, vdupq_n_u8(k))) & kMask;
 				}
 			};
 #endif
@@ -101,6 +133,18 @@ namespace xer {
 
 #if XER_SSE2_AVAILABLE
 			using M128i = unordered_flat_table_::M128i;
+			using Judge = std::uint32_t;
+
+			static std::uint32_t judge_index(const Judge j)noexcept {
+				return ::xer::countr_zero(j);
+			}
+#elif XER_NEON_AVAILABLE
+			using M128i = unordered_flat_table_::NeonGroup;
+			using Judge = std::uint64_t;
+
+			static std::uint32_t judge_index(const Judge j)noexcept {
+				return ::xer::countr_zero(j) >> 2;
+			}
 #endif
 
 		
@@ -199,13 +243,16 @@ namespace xer {
 				flush_groups(new_pgroup, new_cap);
 				const std::size_t new_group_mask = new_cap - 1;
 
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+
 				const std::size_t i0End = group_count_;
 				for (std::size_t i0 = 0; i0 < i0End; i0++) {
-#if XER_SSE2_AVAILABLE
-					for (std::uint32_t judge0 = M128i{ pgroup_ + i0 }.match_have_unit();
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
+					for (Judge judge0 = M128i{ pgroup + i0 }.match_have_unit();
 						judge0 != 0;
 						judge0 &= judge0 - 1) {
-						Unit& u = punit_[gtou_index(i0, countr_zero(judge0))];
+						Unit& u = punit[gtou_index(i0, judge_index(judge0))];
 
 						const std::size_t hash_r = get_unit_hash(u);
 
@@ -216,9 +263,9 @@ namespace xer {
 
 						while (true) {
 							Group* const pg1 = new_pgroup + index;
-							const std::uint32_t judge1 = M128i{ pg1 }.match_empty();
+							const Judge judge1 = M128i{ pg1 }.match_empty();
 							if (judge1 != 0) {
-								const std::uint32_t j1 = countr_zero(judge1);
+								const std::uint32_t j1 = judge_index(judge1);
 
 								pg1->ctrls[j1] = label;
 
@@ -235,12 +282,11 @@ namespace xer {
 						}
 
 					}
-
 #else
-					const std::uint8_t* const pc0 = pgroup_[i0].ctrls;
+					const std::uint8_t* const pc0 = pgroup[i0].ctrls;
 					for (std::size_t j0 = 0; j0 < 15; j0++) {
 						if (pc0[j0] != 0) {
-							Unit& u = punit_[gtou_index(i0, j0)];
+							Unit& u = punit[gtou_index(i0, j0)];
 
 							const std::size_t hash_r = get_unit_hash(u);
 
@@ -274,7 +320,7 @@ namespace xer {
 				}
 
 
-				details_::aligned_free_raw<alignof(Group)>(pgroup_);
+				details_::aligned_free_raw<alignof(Group)>(pgroup);
 
 				pgroup_ = new_pgroup;
 				punit_ = new_punit;
@@ -291,32 +337,38 @@ namespace xer {
 			* if success, will write the label byte
 			*/
 			Unit* try_insert_unckecked(const Key& k)const noexcept {
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
+				const std::size_t group_mask = group_mask_;
+
 				const std::size_t hash_r = h_(k);
-				std::size_t index = (hash_r >> 8)&group_mask_;
+				std::size_t index = (hash_r >> 8)&group_mask;
 				const std::uint8_t label = fine_label(hash_r);
+
 
 				bool find_e = false;
 				std::uint32_t e_j;
 				std::size_t e_index;
 
 				std::size_t step = 0;
-				while (step < group_count_) {
-					const Group* const pg = pgroup_ + index;
-#if XER_SSE2_AVAILABLE
+				while (step < group_count) {
+					const Group* const pg = pgroup + index;
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
 					const M128i mi{ pg };
 
-					for (std::uint32_t judge = mi.match(label);
+					for (Judge judge = mi.match(label);
 						judge != 0;
 						judge &= judge - 1) {
-						if (k == get_unit_key(punit_[gtou_index(index, countr_zero(judge))]))
+						if (k == get_unit_key(punit[gtou_index(index, judge_index(judge))]))
 							return nullptr;
 					}
 
 					if (!find_e) {
-						const std::uint32_t judge = mi.match_empty();
+						const Judge judge = mi.match_empty();
 						if (judge != 0) {
 							find_e = true;
-							e_j = countr_zero(judge);
+							e_j = judge_index(judge);
 							e_index = index;
 						}
 					}
@@ -324,7 +376,7 @@ namespace xer {
 
 					const std::uint8_t* const pc = pg->ctrls;
 					for (std::uint32_t i = 0; i < 15; i++) {
-						if (pc[i] == label && k == get_unit_key(punit_[gtou_index(index, i)]))
+						if (pc[i] == label && k == get_unit_key(punit[gtou_index(index, i)]))
 							return nullptr;
 					}
 
@@ -343,29 +395,29 @@ namespace xer {
 
 					if ((pg->ofw & (1 << (label & 0x7))) == 0)break;
 					step++;
-					index = (index + step) & group_mask_;
+					index = (index + step) & group_mask;
 				}
 
 				if (find_e) {
-					pgroup_[e_index].ctrls[e_j] = label;
-					return punit_ + gtou_index(e_index, e_j);
+					pgroup[e_index].ctrls[e_j] = label;
+					return punit + gtou_index(e_index, e_j);
 				}
 				else {//!find_e
-					Group* pg = pgroup_ + index;
+					Group* pg = pgroup + index;
 
 					while (true) {
 						pg->ofw |= 1 << (label & 0x7);
 						step++;
-						index = (index + step) & group_mask_;
-						pg = pgroup_ + index;
+						index = (index + step) & group_mask;
+						pg = pgroup + index;
 
-#if XER_SSE2_AVAILABLE
-						const std::uint32_t judge = M128i{ pg }.match_empty();
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
+						const Judge judge = M128i{ pg }.match_empty();
 						if (judge != 0) {
-							const std::uint32_t i = countr_zero(judge);
+							const std::uint32_t i = judge_index(judge);
 							pg->ctrls[i] = label;
 
-							return punit_ + gtou_index(index, i);
+							return punit + gtou_index(index, i);
 						}
 #else
 						std::uint8_t* const pc = pg->ctrls;
@@ -373,7 +425,7 @@ namespace xer {
 							if (pc[i] == 0) {
 								pc[i] = label;
 
-								return punit_ + gtou_index(index, i);
+								return punit + gtou_index(index, i);
 							}
 						}
 #endif
@@ -385,18 +437,23 @@ namespace xer {
 			using FindPtrConst_t = std::conditional_t<has_value, const Value*, const Key*>;
 
 			FindPtr_t find_impl(const Key& k)const noexcept {
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
+				const std::size_t group_mask = group_mask_;
+
 				const std::size_t hash_r = h_(k);
-				std::size_t index = (hash_r >> 8) & group_mask_;
+				std::size_t index = (hash_r >> 8) & group_mask;
 				const std::uint8_t label = fine_label(hash_r);
 
 				std::size_t step = 0;
-				while (step < group_count_) {
-					Group* const pg = pgroup_ + index;
-#if XER_SSE2_AVAILABLE
-					for (std::uint32_t judge = M128i{ pg }.match(label);
+				while (step < group_count) {
+					Group* const pg = pgroup + index;
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
+					for (Judge judge = M128i{ pg }.match(label);
 						judge != 0;
 						judge &= judge - 1) {
-						Unit* const pu = punit_+ gtou_index(index ,countr_zero(judge));
+						Unit* const pu = punit+ gtou_index(index ,judge_index(judge));
 						if (k == get_unit_key(*pu)) {
 							if constexpr (has_value) {
 								return addressof(pu->second);
@@ -410,7 +467,7 @@ namespace xer {
 					std::uint8_t* const pc = pg->ctrls;
 					for (std::uint32_t i = 0; i < 15; i++) {
 						if (pc[i] == label) {
-							Unit* const pu = punit_ + gtou_index(index, i);
+							Unit* const pu = punit + gtou_index(index, i);
 							if (k == get_unit_key(*pu)) {
 								if constexpr (has_value) {
 									return addressof(pu->second);
@@ -425,7 +482,7 @@ namespace xer {
 					if ((pg->ofw & (1 << (label & 0x7))) == 0)break;
 
 					step++;
-					index = (index + step) & group_mask_;
+					index = (index + step) & group_mask;
 				}
 
 				return nullptr;
@@ -433,28 +490,32 @@ namespace xer {
 
 
 			void destroy_units_and_free()noexcept {
-				for (std::size_t i = 0; i < group_count_; i++) {
-					const Group* const pg = pgroup_ + i;
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
 
-#if XER_SSE2_AVAILABLE
-					for (std::uint32_t judge = M128i{ pg }.match_have_unit();
+				for (std::size_t i = 0; i < group_count; i++) {
+					const Group* const pg = pgroup + i;
+
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
+					for (Judge judge = M128i{ pg }.match_have_unit();
 						judge != 0;
 						judge &= judge - 1) {
-						destroy_at(punit_ + gtou_index(i, countr_zero(judge)));
+						destroy_at(punit + gtou_index(i, judge_index(judge)));
 					}
 #else
 					const std::uint8_t* const pc = pg->ctrls;
 
 					for (std::uint32_t j = 0; j < 15; j++) {
 						if (pc[j] != 0) {
-							destroy_at(punit_ + gtou_index(i, j));
+							destroy_at(punit + gtou_index(i, j));
 						}
 					}
 #endif
 
 				}
 
-				aligned_free_raw<alignof(Group)>(pgroup_);
+				aligned_free_raw<alignof(Group)>(pgroup);
 			}
 
 			void to_void()noexcept {
@@ -480,23 +541,24 @@ namespace xer {
 				return ret::success;
 			}
 
-
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
 			template<bool is_const,std::uint32_t JG,typename F>
 			requires
 			(JG==0&&std::is_nothrow_invocable_r_v<void, F,const Key&>) ||
 			(JG==1&&has_value && std::is_nothrow_invocable_r_v<void, F,std::conditional_t<is_const,const Value&,Value&> >) ||
 			(JG==2&&has_value && std::is_nothrow_invocable_r_v<void, F, const Key&, std::conditional_t<is_const, const Value&, Value&> >)
-			void for_each_impl(F && f)const noexcept {
+				XER_FORCE_INLINE void for_each_impl_simd(F && f)const noexcept {
+				const Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
 
-				for (std::size_t i = 0; i < group_count_; i++) {
-					const Group* const pg = pgroup_ + i;
-
-#if XER_SSE2_AVAILABLE
-					for (std::uint32_t judge = M128i{ pg }.match_have_unit();
+				for (std::size_t i = 0; i < group_count; i++) {
+					const Group* const pg = pgroup + i;
+					for (Judge judge = M128i{ pg }.match_have_unit();
 						judge != 0;
 						judge &= judge - 1) {
-						const std::uint32_t j = countr_zero(judge);
-						Unit* const pu = punit_ + gtou_index(i, j);
+						const std::uint32_t j = judge_index(judge);
+						Unit* const pu = punit + gtou_index(i, j);
 
 						if constexpr (JG == 0) {
 							static_cast<F&&>(f)(get_unit_key(*pu));
@@ -508,13 +570,30 @@ namespace xer {
 							static_cast<F&&>(f)(pu->first, pu->second);
 						}
 					}
-#else
-					std::uint8_t* const pc = pg->ctrls;
+				}
+			}
+#endif
+
+			template<bool is_const, std::uint32_t JG, typename F>
+				requires
+			(JG == 0 && std::is_nothrow_invocable_r_v<void, F, const Key&>) ||
+				(JG == 1 && has_value && std::is_nothrow_invocable_r_v<void, F, std::conditional_t<is_const, const Value&, Value&> >) ||
+				(JG == 2 && has_value && std::is_nothrow_invocable_r_v<void, F, const Key&, std::conditional_t<is_const, const Value&, Value&> >)
+				XER_FORCE_INLINE void for_each_impl_scalar(F && f)const noexcept {
+				const Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
+
+
+				for (std::size_t i = 0; i < group_count; i++) {
+					const Group* const pg = pgroup + i;
+
+					const std::uint8_t* const pc = pg->ctrls;
 
 					for (std::uint32_t j = 0; j < 15; j++) {
 						const std::uint8_t label = pc[j];
 						if (label != 0) {
-							Unit* const pu = punit_ + gtou_index(i, j);
+							Unit* const pu = punit + gtou_index(i, j);
 
 							if constexpr (JG == 0) {
 								static_cast<F&&>(f)(get_unit_key(*pu));
@@ -527,27 +606,58 @@ namespace xer {
 							}
 						}
 					}
-#endif
-
 				}
 			}
 
+
+			template<bool is_const, std::uint32_t JG, typename F>
+				requires
+			(JG == 0 && std::is_nothrow_invocable_r_v<void, F, const Key&>) ||
+				(JG == 1 && has_value && std::is_nothrow_invocable_r_v<void, F, std::conditional_t<is_const, const Value&, Value&> >) ||
+				(JG == 2 && has_value && std::is_nothrow_invocable_r_v<void, F, const Key&, std::conditional_t<is_const, const Value&, Value&> >)
+				XER_FORCE_INLINE void for_each_impl(F && f)const noexcept {
+#if XER_SSE2_AVAILABLE
+#	if XER_COMPILER(GCC)||XER_COMPILER(CLANG)
+				if (size_ > (group_count_ << 2) + (group_count_ << 1)) {
+					for_each_impl_scalar<is_const, JG, F>(::xer::forward<F>(f));
+				}
+				else {
+					for_each_impl_simd<is_const, JG, F>(::xer::forward<F>(f));
+				}
+#	else
+				for_each_impl_simd<is_const, JG, F>(::xer::forward<F>(f));
+#	endif
+#elif XER_NEON_AVAILABLE
+				if (size_ > (group_count_ << 1) + group_count_) {
+					for_each_impl_scalar<is_const, JG, F>(::xer::forward<F>(f));
+				}
+				else {
+					for_each_impl_simd<is_const, JG, F>(::xer::forward<F>(f));
+				}
+#else
+				for_each_impl_scalar<is_const,JG, F>(::xer::forward<F>(f));
+#endif
+			}
+
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
 			template<std::uint32_t JG, typename F>
 				requires
 			(JG == 0 && std::is_nothrow_invocable_r_v<bool, F, const Key&>) ||
 				(JG == 1 && has_value && std::is_nothrow_invocable_r_v<bool, F, const Value&>) ||
 				(JG == 2 && has_value && std::is_nothrow_invocable_r_v<bool, F, const Key&, const Value&>)
-				void erase_if_impl(F && f)noexcept {
+				XER_FORCE_INLINE void erase_if_impl_simd(F && f)noexcept {
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
 
-				for (std::size_t i = 0; i < group_count_; i++) {
-					Group* const pg = pgroup_ + i;
+				for (std::size_t i = 0; i < group_count; i++) {
+					Group* const pg = pgroup + i;
 
-#if XER_SSE2_AVAILABLE
-					for (std::uint32_t judge = M128i{ pg }.match_have_unit();
+					for (Judge judge = M128i{ pg }.match_have_unit();
 						judge != 0;
 						judge &= judge - 1) {
-						const std::uint32_t j = countr_zero(judge);
-						Unit* const pu = punit_ + gtou_index(i, j);
+						const std::uint32_t j = judge_index(judge);
+						Unit* const pu = punit + gtou_index(i, j);
 
 						if constexpr (JG == 0) {
 							if (!static_cast<F&&>(f)(get_unit_key(*pu))) continue;
@@ -564,13 +674,28 @@ namespace xer {
 						if (pg->ofw & static_cast<std::uint8_t>(1 << ((pg->ctrls[j]) & 0x7)))gate_--;
 						pg->ctrls[j] = 0;
 					}
-#else
+				}
+			}
+#endif
+
+			template<std::uint32_t JG, typename F>
+				requires
+			(JG == 0 && std::is_nothrow_invocable_r_v<bool, F, const Key&>) ||
+				(JG == 1 && has_value && std::is_nothrow_invocable_r_v<bool, F, const Value&>) ||
+				(JG == 2 && has_value && std::is_nothrow_invocable_r_v<bool, F, const Key&, const Value&>)
+				XER_FORCE_INLINE void erase_if_impl_scalar(F && f)noexcept {
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
+
+				for (std::size_t i = 0; i < group_count; i++) {
+					Group* const pg = pgroup + i;
 					std::uint8_t* const pc = pg->ctrls;
 
 					for (std::uint32_t j = 0; j < 15; j++) {
 						const std::uint8_t label = pc[j];
 						if (label != 0) {
-							Unit* const pu = punit_ + gtou_index(i, j);
+							Unit* const pu = punit + gtou_index(i, j);
 
 							if constexpr (JG == 0) {
 								if (!static_cast<F&&>(f)(get_unit_key(*pu))) continue;
@@ -588,9 +713,38 @@ namespace xer {
 							pc[j] = 0;
 						}
 					}
-#endif
 
 				}
+			}
+
+			template<std::uint32_t JG, typename F>
+				requires
+			(JG == 0 && std::is_nothrow_invocable_r_v<bool, F, const Key&>) ||
+				(JG == 1 && has_value && std::is_nothrow_invocable_r_v<bool, F, const Value&>) ||
+				(JG == 2 && has_value && std::is_nothrow_invocable_r_v<bool, F, const Key&, const Value&>)
+				XER_FORCE_INLINE void erase_if_impl(F && f)noexcept {
+#if XER_SSE2_AVAILABLE
+#	if XER_COMPILER(MSVC)
+				if (size_ > (group_count_ << 2) + (group_count_ << 1)) {
+#	else
+				if (size_ > (group_count_ << 2)) {
+#	endif
+					erase_if_impl_scalar<JG, F>(::xer::forward<F>(f));
+				}
+				else {
+					erase_if_impl_simd<JG, F>(::xer::forward<F>(f));
+				}
+#elif XER_NEON_AVAILABLE
+				if (size_ > (group_count_ << 1)) {
+					erase_if_impl_scalar<JG, F>(::xer::forward<F>(f));
+				}
+				else {
+					erase_if_impl_simd<JG, F>(::xer::forward<F>(f));
+				}
+#else
+
+				erase_if_impl_scalar<JG, F>(::xer::forward<F>(f));
+#endif
 			}
 
 
@@ -767,21 +921,25 @@ namespace xer {
 		
 
 			ret erase(const Key& k)noexcept {
+				Group* const pgroup = pgroup_;
+				Unit* const punit = punit_;
+				const std::size_t group_count = group_count_;
+				const std::size_t group_mask = group_mask_;
+
 				const std::size_t hash_r = h_(k);
-				std::size_t index = (hash_r >> 8)&group_mask_;
+				std::size_t index = (hash_r >> 8)&group_mask;
 				const std::uint8_t label = fine_label(hash_r);
 
-
 				std::size_t step = 0;
-				while (step < group_count_) {
-					Group* const pg = pgroup_ + index;
-#if XER_SSE2_AVAILABLE
-					for (std::uint32_t judge = M128i{ pg }.match(label);
+				while (step < group_count) {
+					Group* const pg = pgroup + index;
+#if XER_SSE2_AVAILABLE||XER_NEON_AVAILABLE
+					for (Judge judge = M128i{ pg }.match(label);
 						judge != 0;
 						judge &= judge - 1) {
-						const std::uint32_t i = countr_zero(judge);
+						const std::uint32_t i = judge_index(judge);
 
-						Unit* const pu = punit_ + gtou_index(index, i);
+						Unit* const pu = punit + gtou_index(index, i);
 
 						if (k == get_unit_key(*pu)) {
 							pg->ctrls[i] = 0;
@@ -797,7 +955,7 @@ namespace xer {
 					std::uint8_t* const pc = pg->ctrls;
 					for (std::uint32_t i = 0; i < 15; i++) {
 						if (pc[i] == label) {
-							Unit* const pu = punit_ + gtou_index(index, i);
+							Unit* const pu = punit + gtou_index(index, i);
 
 							if (k == get_unit_key(*pu)) {
 								pc[i] = 0;
@@ -814,7 +972,7 @@ namespace xer {
 					if ((pg->ofw & (1 << (label & 0x7))) == 0)break;
 
 					step++;
-					index = (index + step) & group_mask_;
+					index = (index + step) & group_mask;
 				}
 
 				return ret::value_no_found;
@@ -823,7 +981,7 @@ namespace xer {
 
 			template<typename F>
 			requires std::is_nothrow_invocable_r_v<bool,F,const Key&>
-			void erase_if_k(F&& f)noexcept {
+			XER_FORCE_INLINE void erase_if_k(F&& f)noexcept {
 				erase_if_impl<0>(::xer::forward<F>(f));
 			}
 
@@ -831,7 +989,7 @@ namespace xer {
 			requires 
 			(has_value)&&
 			std::is_nothrow_invocable_r_v<bool, F, const Value&>
-			void erase_if_v(F&& f)noexcept {
+				XER_FORCE_INLINE void erase_if_v(F&& f)noexcept {
 				erase_if_impl<1>(::xer::forward<F>(f));
 			}
 
@@ -839,7 +997,7 @@ namespace xer {
 			requires
 			(has_value) &&
 			std::is_nothrow_invocable_r_v<bool, F,const Key&, const Value&>
-			void erase_if_kv(F&& f)noexcept {
+				XER_FORCE_INLINE void erase_if_kv(F&& f)noexcept {
 				erase_if_impl<2>(::xer::forward<F>(f));
 			}
 
@@ -855,7 +1013,7 @@ namespace xer {
 
 			template<typename F>
 			requires std::is_nothrow_invocable_r_v<void, F,const Key&>
-			void for_each_k(F&& f)const noexcept {
+			XER_FORCE_INLINE void for_each_k(F&& f)const noexcept {
 				for_each_impl<true, 0>(::xer::forward<F>(f));
 			}
 
@@ -863,7 +1021,7 @@ namespace xer {
 			requires 
 			(has_value)&&
 			std::is_nothrow_invocable_r_v<void,F,Value&>
-			void for_each_v(F&& f)noexcept {
+				XER_FORCE_INLINE void for_each_v(F&& f)noexcept {
 				for_each_impl<false, 1>(::xer::forward<F>(f));
 			}
 
@@ -871,7 +1029,7 @@ namespace xer {
 			requires
 			(has_value) &&
 			std::is_nothrow_invocable_r_v<void, F,const Value&>
-			void for_each_v(F&& f)const noexcept {
+				XER_FORCE_INLINE void for_each_v(F&& f)const noexcept {
 				for_each_impl<true, 1>(::xer::forward<F>(f));
 			}
 
@@ -879,7 +1037,7 @@ namespace xer {
 			requires
 			(has_value) &&
 			std::is_nothrow_invocable_r_v<void, F,const Key&,Value&>
-			void for_each_kv(F&& f)noexcept {
+				XER_FORCE_INLINE void for_each_kv(F&& f)noexcept {
 				for_each_impl<false, 2>(::xer::forward<F>(f));
 			}
 
@@ -887,7 +1045,7 @@ namespace xer {
 			requires
 			(has_value) &&
 			std::is_nothrow_invocable_r_v<void, F, const Key&,const Value&>
-			void for_each_kv(F&& f)const noexcept {
+				XER_FORCE_INLINE void for_each_kv(F&& f)const noexcept {
 				for_each_impl<true, 2>(::xer::forward<F>(f));
 			}
 		};

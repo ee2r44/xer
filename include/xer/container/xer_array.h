@@ -40,7 +40,6 @@ namespace xer {
 
 	static_assert(std::is_trivial_v<int>&& std::is_trivial_v<array<int, 2>>,
 		"array<trivial-type,N> must be trivial type");
-
 }
 
 #endif

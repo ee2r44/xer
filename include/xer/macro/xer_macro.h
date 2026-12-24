@@ -260,6 +260,18 @@ static_assert(XER_BYTE_ORDER(BIG) || XER_BYTE_ORDER(LITTLE), "unsupported byte o
 //XER_POPCNT_AVAILABLE END
 
 
+// XER_NEON_AVAILABLE BEGIN
+#if !defined(XER_NEON_AVAILABLE)
+#	if XER_CPU(ARM64) && XER_BYTE_ORDER(LITTLE) && \
+		(defined(__ARM_NEON) || defined(__ARM_NEON__) || XER_COMPILER(MSVC))
+#		define XER_NEON_AVAILABLE true
+#	else
+#		define XER_NEON_AVAILABLE false
+#	endif
+#endif
+// XER_NEON_AVAILABLE END
+
+
 //XER_HAS_ALIGNED_ALLOC BEGIN
 #if !defined(XER_HAS_ALIGNED_ALLOC)
 #	if XER_PLATFORM(WINDOWS)

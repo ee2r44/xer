@@ -231,7 +231,6 @@ namespace xer {
 
 		bool store(std::FILE* const f)const noexcept {
 			if (f == nullptr)return false;
-
 			const int o = 1;
 
 			if (std::fwrite(&o, sizeof(int), 1, f) != 1 ||

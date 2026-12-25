@@ -355,6 +355,11 @@ namespace xer {
 				::xer::destroy_at(ptr_ + size_);
 				return result;
 			}
+			else if constexpr (std::is_nothrow_constructible_v<T,const T&>) {
+				T result = *(ptr_ + size_);
+				::xer::destroy_at(ptr_ + size_);
+				return static_cast<const T&>(result);;
+			}
 			else {
 				static_assert(false, "vector-error");
 			}

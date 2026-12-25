@@ -259,6 +259,17 @@ static_assert(XER_BYTE_ORDER(BIG) || XER_BYTE_ORDER(LITTLE), "unsupported byte o
 #endif
 //XER_POPCNT_AVAILABLE END
 
+//XER_LZCNT_AVAILABLE BEGIN
+#if !defined(XER_LZCNT_AVAILABLE)
+#	if (XER_CPU(X86_64) || XER_CPU(X86_32)) && \
+		(defined(__LZCNT__) || (XER_COMPILER(MSVC) && _MSC_VER >= 1900 && defined(__AVX2__)))
+#		define XER_LZCNT_AVAILABLE true
+#	else
+#		define XER_LZCNT_AVAILABLE false
+#	endif
+#endif
+//XER_LZCNT_AVAILABLE END
+
 
 // XER_NEON_AVAILABLE BEGIN
 #if !defined(XER_NEON_AVAILABLE)

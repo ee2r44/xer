@@ -216,76 +216,6 @@ namespace xer {
 #endif
 
 
-#if XER_COMPILER(GCC)
-		template<typename T>
-		requires bit_manipulatable<T>
-		std::uint32_t countr_zero_gcc(const T t)noexcept {
-
-#	if XER_HAS_BUILTIN(__builtin_ctzg)
-			return __builtin_ctzg(t, static_cast<int>(sizeof(T) << 3));
-#	else
-#		if XER_HAS_BUILTIN_INT128
-			if constexpr (sizeof(T) == 16) {
-				const std::uint64_t low = static_cast<std::uint64_t>(t);
-				const std::uint64_t high = static_cast<std::uint64_t>(t >> 64);
-
-				return
-					low == 0 ?
-					64 + countr_zero_gcc(high) :
-					countr_zero_gcc(low);
-			}
-			else
-#		endif
-			if constexpr (sizeof(T) == 8) {
-#		if XER_ARCH(64)
-#			if XER_HAS_BUILTIN(__builtin_ctzll)
-				return t == 0 ? 64 : __builtin_ctzll(t);
-#			else
-				return countr_zero_fallback(t);
-#			endif
-#		elif XER_ARCH(32)
-				const std::uint32_t low = static_cast<std::uint32_t>(t);
-				const std::uint32_t high = static_cast<std::uint32_t>(t>>32);
-
-				return
-					low == 0 ?
-					32 + countr_zero_gcc(high) :
-					countr_zero_gcc(low);
-#		endif
-			}
-			else if constexpr (sizeof(T) == 4) {
-#		if XER_HAS_BUILTIN(__builtin_ctz)
-				return t == 0 ? 32 : __builtin_ctz(t);
-#		else
-				return countr_zero_fallback(t);
-#		endif
-			}
-			else if constexpr (sizeof(T) == 2) {
-#		if XER_HAS_BUILTIN(__builtin_ctz)
-				constexpr std::uint32_t mask = 0xFFFF0000;
-				return t == 0 ? 16 : __builtin_ctz(t|mask);
-#		else
-				return countr_zero_fallback(t);
-#		endif
-			}
-			else if constexpr (sizeof(T) == 1) {
-#		if XER_HAS_BUILTIN(__builtin_ctz)
-				constexpr std::uint32_t mask = 0xFFFFFF00;
-				return t == 0 ? 8 : __builtin_ctz(t | mask);
-#		else
-				return countr_zero_fallback(t);
-#		endif
-			}
-			else {
-				static_assert(false, "unsupported type");
-			}
-#	endif
-		}
-
-
-#endif
-
-
 
 
 		template<typename T>
@@ -357,6 +287,21 @@ namespace xer {
 				return 0;
 			}
 		}
+
+#if XER_COMPILER(GCC)
+		template<typename T>
+			requires bit_manipulatable<T>
+		std::uint32_t countr_zero_gcc(const T t)noexcept {
+
+#	if XER_HAS_BUILTIN(__builtin_ctzg)
+			return __builtin_ctzg(t, static_cast<int>(sizeof(T) << 3));
+#	else
+			return countr_zero_normal(t);
+#	endif
+		}
+
+
+#endif
 
 
 
